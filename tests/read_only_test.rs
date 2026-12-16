@@ -100,3 +100,24 @@ async fn turning_read_only_off_allows_writes_again() {
     db.execute_query("DELETE FROM t").await.unwrap();
     assert_eq!(count(&db).await, "0");
 }
+
+#[tokio::test]
+async fn comment_and_case_tricks_cannot_hide_a_write_in_read_only_mode() {
+    // Issue #26 starting list: "comment and case tricks". A leading comment
+    // or mixed-case keywords must not smuggle a write past the policy layer
+    // or the database-level `PRAGMA query_only` layer.
+    let tmp = TempDb::new("tricks");
+    let db = seeded(&tmp).await;
+    db.set_read_only(true);
+
+    for sql in [
+        "/* harmless */ DeLeTe FrOm t",
+        "-- harmless\nUpDaTe t SeT name = 'x'",
+        "/* multi\nline */ INSERT INTO t (name) VALUES ('x')",
+        "WITH d AS (/* c */ UPDATE t SET name = 'x' RETURNING *) SELECT * FROM d",
+        "RePlAcE INTO t (id, name) VALUES (1, 'x')",
+    ] {
+        assert!(db.execute_query(sql).await.is_err(), "{}", sql);
+    }
+    assert_eq!(count(&db).await, "2");
+}

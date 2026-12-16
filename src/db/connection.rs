@@ -1,7 +1,10 @@
 use super::schema::{ColumnInfo, SchemaInfo, TableInfo};
+use crate::policy::{check_read_only, DbKind, PolicyError};
 use anyhow::Result;
 use sqlx::any::{AnyPoolOptions, AnyRow};
-use sqlx::{AnyPool, Column, Row, ValueRef};
+use sqlx::pool::PoolConnection;
+use sqlx::{Any, AnyConnection, AnyPool, Column, Row, ValueRef};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Sanitizes a SQL identifier to prevent injection attacks.
 /// Rejects names containing double quotes, null bytes, or backslashes
@@ -19,9 +22,53 @@ fn sanitize_identifier(name: &str) -> Result<String> {
     Ok(format!("\"{}\"", name))
 }
 
+/// Holds a pooled connection while it is in read-only state. Unless the reset
+/// succeeded and `disarm` was called, dropping it closes the connection, so a
+/// cancelled or failed run never puts a read-only or mid-transaction
+/// connection back in the pool.
+///
+/// Exception: an in-memory SQLite database lives and dies with its single
+/// connection, so closing it would destroy all the data. There the guard
+/// keeps the connection (`close_on_drop` is false) and the caller makes sure
+/// `query_only` is set explicitly before every query instead.
+struct ReadOnlyGuard {
+    conn: Option<PoolConnection<Any>>,
+    armed: bool,
+    close_on_drop: bool,
+}
+
+impl ReadOnlyGuard {
+    fn new(conn: PoolConnection<Any>, close_on_drop: bool) -> Self {
+        Self {
+            conn: Some(conn),
+            armed: true,
+            close_on_drop,
+        }
+    }
+    fn conn(&mut self) -> &mut AnyConnection {
+        self.conn.as_mut().expect("connection present until drop")
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReadOnlyGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.conn.take() {
+            if self.armed && self.close_on_drop {
+                c.close_on_drop();
+            }
+        }
+    }
+}
+
 pub struct Database {
     pool: AnyPool,
     pub db_type: String,
+    read_only: AtomicBool,
+    /// In-memory SQLite: one connection that must never be closed.
+    in_memory: bool,
 }
 
 impl Database {
@@ -48,12 +95,59 @@ impl Database {
             .connect(url)
             .await?;
 
-        Ok(Self { pool, db_type })
+        Ok(Self {
+            pool,
+            db_type,
+            read_only: AtomicBool::new(false),
+            in_memory,
+        })
     }
 
+    /// Turns read-only mode on or off. While on, `execute_query` refuses
+    /// anything but a single read statement (see `crate::policy`) and also
+    /// asks the database to refuse writes on the connection it uses.
+    pub fn set_read_only(&self, on: bool) {
+        self.read_only.store(on, Ordering::SeqCst);
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
+    }
+
+    /// Every query from the TUI and the `-e` flag goes through here, so the
+    /// read-only checks live in this one place.
     pub async fn execute_query(&self, sql: &str) -> Result<QueryResult> {
+        let read_only = self.is_read_only();
+        if read_only {
+            let kind = DbKind::from_db_type(&self.db_type).ok_or(PolicyError::UnknownDatabase)?;
+            check_read_only(sql, kind)?;
+        }
+        self.run(sql, read_only).await
+    }
+
+    /// Runs `sql` with only the database-level read-only layer, skipping the
+    /// SQL policy. Test-only, so library users cannot reach it.
+    #[cfg(test)]
+    async fn execute_read_only_unchecked(&self, sql: &str) -> Result<QueryResult> {
+        self.run(sql, true).await
+    }
+
+    async fn run(&self, sql: &str, read_only: bool) -> Result<QueryResult> {
         let start = std::time::Instant::now();
-        let rows: Vec<AnyRow> = sqlx::query(sql).fetch_all(&self.pool).await?;
+        let rows: Vec<AnyRow> = if read_only {
+            self.fetch_read_only(sql).await?
+        } else if self.in_memory {
+            // A cancelled read-only run may have left `query_only = ON` on the
+            // only connection (it cannot be closed without losing the data),
+            // so switch it off explicitly before a normal run.
+            let mut conn = self.pool.acquire().await?;
+            sqlx::raw_sql("PRAGMA query_only = OFF")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query(sql).fetch_all(&mut *conn).await?
+        } else {
+            sqlx::query(sql).fetch_all(&self.pool).await?
+        };
         let duration = start.elapsed();
 
         let columns: Vec<String> = if !rows.is_empty() {
@@ -106,6 +200,29 @@ impl Database {
             row_count: rows.len(),
             execution_time_ms: duration.as_millis() as u64,
         })
+    }
+
+    /// Runs one query on a single pooled connection with the database's own
+    /// read-only switch on, then puts the connection back as it was:
+    /// Postgres and MySQL use a READ ONLY transaction that is always rolled
+    /// back, SQLite uses `PRAGMA query_only`.
+    async fn fetch_read_only(&self, sql: &str) -> Result<Vec<AnyRow>> {
+        let (begin, end) = match self.db_type.as_str() {
+            "postgresql" => ("BEGIN READ ONLY", "ROLLBACK"),
+            "mysql" => ("START TRANSACTION READ ONLY", "ROLLBACK"),
+            "sqlite" => ("PRAGMA query_only = ON", "PRAGMA query_only = OFF"),
+            _ => return Err(PolicyError::UnknownDatabase.into()),
+        };
+        let mut guard = ReadOnlyGuard::new(self.pool.acquire().await?, !self.in_memory);
+        // raw_sql sends plain text, not a prepared statement.
+        sqlx::raw_sql(begin).execute(guard.conn()).await?;
+        let result = sqlx::query(sql).fetch_all(guard.conn()).await;
+        // If the reset fails, or this future is dropped before it finishes,
+        // the guard closes the connection instead of pooling it.
+        if sqlx::raw_sql(end).execute(guard.conn()).await.is_ok() {
+            guard.disarm();
+        }
+        Ok(result?)
     }
 
     pub async fn introspect(&self) -> Result<SchemaInfo> {
@@ -302,5 +419,108 @@ mod tests {
         assert!(sanitize_identifier("users\"; DROP TABLE").is_err());
         assert!(sanitize_identifier("users\0evil").is_err());
         assert!(sanitize_identifier("users\\evil").is_err());
+    }
+
+    fn temp_db_url(name: &str) -> (std::path::PathBuf, String) {
+        let path = std::env::temp_dir().join(format!(
+            "querywise-conn-{}-{}-{}.db",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite:{}?mode=rwc", path.display());
+        (path, url)
+    }
+
+    async fn first_cell(db: &Database, sql: &str) -> String {
+        db.execute_query(sql).await.unwrap().rows[0][0].clone()
+    }
+
+    #[tokio::test]
+    async fn database_layer_blocks_writes_even_if_the_policy_is_skipped() {
+        let (path, url) = temp_db_url("layer2");
+        let db = Database::connect(&url).await.unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        db.execute_query("INSERT INTO t (name) VALUES ('a'), ('b')")
+            .await
+            .unwrap();
+        // Bypasses the SQL policy on purpose: only PRAGMA query_only stands here.
+        let err = db
+            .execute_read_only_unchecked("DELETE FROM t")
+            .await
+            .unwrap_err()
+            .to_string()
+            .to_lowercase();
+        assert!(
+            err.contains("readonly") || err.contains("read-only") || err.contains("read only"),
+            "{}",
+            err
+        );
+        assert_eq!(first_cell(&db, "SELECT COUNT(*) FROM t").await, "2");
+        // The pragma must not stick to the pooled connection afterwards.
+        db.execute_query("INSERT INTO t (name) VALUES ('c')")
+            .await
+            .unwrap();
+        assert_eq!(first_cell(&db, "SELECT COUNT(*) FROM t").await, "3");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_only_run_does_not_leave_the_connection_read_only() {
+        let (path, url) = temp_db_url("cancel");
+        let db = Database::connect(&url).await.unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        // A slow query, dropped by the timeout after PRAGMA query_only = ON.
+        let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000000) SELECT count(*) FROM c";
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            db.execute_read_only_unchecked(slow),
+        )
+        .await;
+        assert!(r.is_err(), "the query should have been cancelled");
+        // Check every pooled connection, not just the next one handed out.
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            held.push(db.pool.acquire().await.unwrap());
+        }
+        for conn in held.iter_mut() {
+            let row = sqlx::query("PRAGMA query_only")
+                .fetch_one(&mut **conn)
+                .await
+                .unwrap();
+            let v: i64 = row.try_get(0).unwrap();
+            assert_eq!(v, 0, "a pooled connection kept query_only = ON");
+        }
+        drop(held);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_only_run_keeps_an_in_memory_database_usable() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000000) SELECT count(*) FROM c";
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            db.execute_read_only_unchecked(slow),
+        )
+        .await;
+        assert!(r.is_err(), "the query should have been cancelled");
+        // Writes work again and the earlier table survived.
+        db.execute_query("INSERT INTO t (name) VALUES ('a')")
+            .await
+            .unwrap();
+        assert_eq!(first_cell(&db, "SELECT COUNT(*) FROM t").await, "1");
     }
 }

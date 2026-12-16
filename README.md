@@ -54,7 +54,7 @@ QueryWise turns plain-English questions into SQL, runs them, and retries with a 
 - Persistent query history with up/down navigation
 - **Query bookmarks**: save the last query with `:bookmark <label>`, list with Ctrl+B or `:bookmarks`, load with `:run <label or number>`
 - CSV export with Ctrl+E
-- Safe mode is being rebuilt to block writes reliably ([#23](https://github.com/rohitgollarahalli/querywise/issues/23)). Until then, use a read-only database user
+- Safe mode (on by default) allows one read-only statement at a time, checked with a SQL parser, and asks the database to refuse writes. `--allow-writes` or Ctrl+S turns it off. The list of blocked functions is best-effort, so use a read-only database role as the real permission boundary. Read-only does not limit query cost (huge result sets, `randomblob`, wide `generate_series` ranges); row and time limits are tracked in [#28](https://github.com/rohitgollarahalli/querywise/issues/28).
 
 ### Configurable
 
@@ -153,12 +153,12 @@ Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
 ```
 User Input (natural language or SQL)
 │
-├─ querywise -e "SQL" ─→ Execute (no safe-mode check yet, see #23)
+├─ querywise -e "SQL" ─→ Safe mode check ──→ Execute
 │
 ├─ :explain ─────→ AI Agent ───→ Plain-English explanation
 ├─ :plan ────────→ EXPLAIN ────→ Execution plan
 │
-├─ SQL detected ──→ Safe mode check (see #23) ──→ Execute
+├─ SQL detected ──→ Safe mode check ──→ Execute
 │
 └─ Natural language ─→ AI Agent ──────────→ Generate SQL
                                               │

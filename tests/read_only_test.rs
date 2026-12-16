@@ -78,7 +78,11 @@ async fn writes_are_refused_but_reads_work_in_read_only_mode() {
         "ATTACH DATABASE ':memory:' AS x",
         "VACUUM INTO '/tmp/should-not-exist.db'",
     ] {
-        assert!(db.execute_query(sql).await.is_err(), "{}", sql);
+        let err = db.execute_query(sql).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<querywise::policy::PolicyError>().is_some(),
+            "{sql}: {err:#}"
+        );
     }
     assert_eq!(count(&db).await, "2");
     assert_eq!(
@@ -104,8 +108,8 @@ async fn turning_read_only_off_allows_writes_again() {
 #[tokio::test]
 async fn comment_and_case_tricks_cannot_hide_a_write_in_read_only_mode() {
     // Issue #26 starting list: "comment and case tricks". A leading comment
-    // or mixed-case keywords must not smuggle a write past the policy layer
-    // or the database-level `PRAGMA query_only` layer.
+    // or mixed-case keywords must not smuggle a write past the SQL policy
+    // layer. (The database layer has its own test in `src/db/connection.rs`.)
     let tmp = TempDb::new("tricks");
     let db = seeded(&tmp).await;
     db.set_read_only(true);
@@ -117,7 +121,11 @@ async fn comment_and_case_tricks_cannot_hide_a_write_in_read_only_mode() {
         "WITH d AS (/* c */ UPDATE t SET name = 'x' RETURNING *) SELECT * FROM d",
         "RePlAcE INTO t (id, name) VALUES (1, 'x')",
     ] {
-        assert!(db.execute_query(sql).await.is_err(), "{}", sql);
+        let err = db.execute_query(sql).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<querywise::policy::PolicyError>().is_some(),
+            "{sql}: {err:#}"
+        );
     }
     assert_eq!(count(&db).await, "2");
 }

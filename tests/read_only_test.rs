@@ -80,7 +80,8 @@ async fn writes_are_refused_but_reads_work_in_read_only_mode() {
     ] {
         let err = db.execute_query(sql).await.unwrap_err();
         assert!(
-            err.downcast_ref::<querywise::policy::PolicyError>().is_some(),
+            err.downcast_ref::<querywise::policy::PolicyError>()
+                .is_some(),
             "{sql}: {err:#}"
         );
     }
@@ -123,7 +124,8 @@ async fn comment_and_case_tricks_cannot_hide_a_write_in_read_only_mode() {
     ] {
         let err = db.execute_query(sql).await.unwrap_err();
         assert!(
-            err.downcast_ref::<querywise::policy::PolicyError>().is_some(),
+            err.downcast_ref::<querywise::policy::PolicyError>()
+                .is_some(),
             "{sql}: {err:#}"
         );
     }

@@ -1,6 +1,6 @@
 # QueryWise
 
-**Talk to your database in plain English. Get SQL back in milliseconds.**
+**Talk to your database in plain English. Get SQL back and see the results.**
 
 [![CI](https://github.com/rohitgollarahalli/querywise/workflows/CI/badge.svg)](https://github.com/rohitgollarahalli/querywise/actions)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -9,7 +9,9 @@
 
 ---
 
-QueryWise is an AI-powered terminal database client built in Rust. Type a question in plain English, get SQL back, see results. When a query fails, it rewrites the SQL and retries automatically. No browser, no GUI, no context switching.
+QueryWise is an AI-powered terminal database client built in Rust. Type a question in plain English, get SQL back, see results. When a query fails, it rewrites the SQL and retries automatically.
+
+An example session:
 
 ```
 $ querywise -f mydb.sqlite
@@ -26,22 +28,7 @@ $ querywise -f mydb.sqlite
 
 ## Why QueryWise
 
-Every other terminal database client assumes you already know SQL. QueryWise doesn't. Describe what you want, and it writes the query, runs it, and shows results. If the query fails, it reads the error, rewrites, and retries. No other TUI database client does this.
-
-| Feature | QueryWise | pgcli | usql | dbcli |
-|---|---|---|---|---|
-| Natural language to SQL | ✅ | ❌ | ❌ | ❌ |
-| Self-healing queries | ✅ | ❌ | ❌ | ❌ |
-| AI query explanation | ✅ | ❌ | ❌ | ❌ |
-| Query execution plan (`:plan`) | ✅ | ❌ | ❌ | ❌ |
-| Local LLM support (Ollama) | ✅ | ❌ | ❌ | ❌ |
-| Safe mode | ✅ | ❌ | ❌ | ❌ |
-| Query bookmarks | ✅ | ❌ | ❌ | ❌ |
-| Multi-database | ✅ | ❌ | ✅ | ❌ |
-| SQL syntax highlighting | ✅ | ✅ | ✅ | ✅ |
-| Query history | ✅ | ✅ | ✅ | ✅ |
-| CSV export | ✅ | ✅ | ❌ | ✅ |
-| Works offline | ✅ (Ollama) | ✅ | ✅ | ✅ |
+QueryWise turns plain-English questions into SQL, runs them, and retries with a fix when a query fails. The direction is safe AI access to databases, and the plan is tracked in [issue #32](https://github.com/rohitgollarahalli/querywise/issues/32).
 
 ## Features
 
@@ -58,21 +45,22 @@ Every other terminal database client assumes you already know SQL. QueryWise doe
 - PostgreSQL, MySQL, and SQLite via sqlx
 - Schema browser with table/column introspection and row counts
 - Connection pooling via sqlx
+- **Known issue:** on SQLite, `SELECT *` on tables with DATETIME columns currently fails ([#20](https://github.com/rohitgollarahalli/querywise/issues/20))
 
 ### Terminal UI
 
 - Four-panel layout: Schema, AI Chat, SQL Preview, Results
-- SQL syntax highlighting (80+ keywords, 35+ functions, 20+ data types)
+- SQL syntax highlighting (70+ keywords, 30+ functions, 20+ data types)
 - Persistent query history with up/down navigation
 - **Query bookmarks**: save the last query with `:bookmark <label>`, list with Ctrl+B or `:bookmarks`, load with `:run <label or number>`
 - CSV export with Ctrl+E
-- Safe mode blocks destructive queries
+- Safe mode is being rebuilt to block writes reliably ([#23](https://github.com/rohitgollarahalli/querywise/issues/23)). Until then, use a read-only database user
 
 ### Configurable
 
 - Ollama model selection via `ollama_model` in config.toml, the `OLLAMA_MODEL` environment variable, or `--model` (config.toml wins if several are set; Anthropic and OpenAI use a fixed model)
-- Works fully offline with Ollama (codellama, mistral, deepseek-coder)
-- Keybinding-driven workflow designed for speed
+- Works fully offline with Ollama (for example codellama or mistral)
+- Keyboard-driven: every action has a shortcut
 
 ## Installation
 
@@ -165,10 +153,12 @@ Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
 ```
 User Input (natural language or SQL)
 │
+├─ querywise -e "SQL" ─→ Execute (no safe-mode check yet, see #23)
+│
 ├─ :explain ─────→ AI Agent ───→ Plain-English explanation
 ├─ :plan ────────→ EXPLAIN ────→ Execution plan
 │
-├─ SQL detected ──→ Safe mode check ──→ Execute
+├─ SQL detected ──→ Safe mode check (see #23) ──→ Execute
 │
 └─ Natural language ─→ AI Agent ──────────→ Generate SQL
                                               │
@@ -217,7 +207,7 @@ cargo clippy      # lint
 cargo fmt --check # format check
 ```
 
-Areas where help is needed: tab completion, multi-line editor, vim keybindings, demo GIF. See [ROADMAP.md](ROADMAP.md) for the full plan.
+Areas where help is needed: tab completion, multi-line editor, vim keybindings, demo GIF. The full plan is in the [roadmap issue](https://github.com/rohitgollarahalli/querywise/issues/32).
 
 ## Built With
 
